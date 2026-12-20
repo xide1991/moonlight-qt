@@ -1,0 +1,387 @@
+#include "input.h"
+
+// ============================================================================
+// 外部绝对坐标注入 (大漠/DM 后台脚本支持)
+// ----------------------------------------------------------------------------
+// 原理: 新增一个 SDL 定时器, 周期性读取坐标文件, 直接调用 LiSendMousePositionEvent
+//       发送 MOUSE_MOVE_ABS 包。此路径绕过 SDL 的 raw input / WM_MOUSEMOVE,
+//       因此大漠的 MoveTo 无需真实移动本地光标即可驱动远端光标。
+//
+// 只改本文件: 定时器在 handleMouseButtonEvent() 中首次点击时启动
+//             (用户场景"点击正常", 故一定会被触发)。
+//
+// 坐标文件:  默认 "moonlight_pos.txt" (进程工作目录, 便携版即 Moonlight.exe 同目录)
+//            可用环境变量 MOONLIGHT_POS_FILE 指定完整路径。
+// 文件格式:  单行 "x,y" 或 "x,y,w,h"
+//            x,y 为 stream 坐标系像素 (本例 0..1280, 0..960)
+//            w,h 为参考尺寸, 默认 1280,960 (须与串流分辨率一致)
+// 适用模式:  相对鼠标模式 (默认/游戏模式)。绝对模式下原生光标位置会持续发包,
+//            与本注入冲突, 无需使用本方案。
+// ============================================================================
+#include <stdio.h>
+
+static SDL_TimerID g_ExtMouseTimer = 0;
+static int g_ExtLastX = -1;
+static int g_ExtLastY = -1;
+static int g_ExtIdleTicks = 0;
+
+static const char* extMousePosFilePath()
+{
+    const char* custom = SDL_getenv("MOONLIGHT_POS_FILE");
+    if (custom != nullptr && custom[0] != '\0') {
+        return custom;
+    }
+    return "moonlight_pos.txt";
+}
+
+static Uint32 SDLCALL extMouseTimerCallback(Uint32 interval, void* param)
+{
+    (void)param;
+
+    const char* path = extMousePosFilePath();
+    FILE* fp = fopen(path, "r");
+    if (fp == nullptr) {
+        // 连续约 10 秒读不到文件则自动停止, 避免空转; 下次点击会重新启动
+        if (++g_ExtIdleTicks > 600) {
+            SDL_RemoveTimer(g_ExtMouseTimer);
+            g_ExtMouseTimer = 0;
+            g_ExtIdleTicks = 0;
+            return 0;
+        }
+        return interval;
+    }
+
+    g_ExtIdleTicks = 0;
+
+    char line[128] = {0};
+    if (fgets(line, sizeof(line), fp) != nullptr) {
+        fclose(fp);
+
+        int x = -1, y = -1, w = 1280, h = 960;
+        if (sscanf(line, "%d,%d,%d,%d", &x, &y, &w, &h) >= 2 &&
+            x >= 0 && y >= 0 && w > 0 && h > 0) {
+            if (x > w) x = w;
+            if (y > h) y = h;
+
+            if (x != g_ExtLastX || y != g_ExtLastY) {
+                g_ExtLastX = x;
+                g_ExtLastY = y;
+                LiSendMousePositionEvent((short)x, (short)y, (short)w, (short)h);
+            }
+        }
+    }
+    else {
+        fclose(fp);
+    }
+
+    return interval;
+}
+
+static void ensureExtMouseTimer()
+{
+    if (g_ExtMouseTimer == 0) {
+        g_ExtMouseTimer = SDL_AddTimer(16, extMouseTimerCallback, nullptr);
+        g_ExtLastX = -1;
+        g_ExtLastY = -1;
+        g_ExtIdleTicks = 0;
+        SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "External mouse injection timer started");
+    }
+}
+// ============================================================================
+// 外部绝对坐标注入 - END
+// ============================================================================
+
+#include <Limelight.h>
+#include "SDL_compat.h"
+#include "streaming/streamutils.h"
+
+void SdlInputHandler::notifyMouseLeave()
+{
+    if (m_NeedsManualCaptureOnLeave) {
+        // SDL on Windows doesn't send the mouse button up until the mouse re-enters the window
+        // after leaving it. This breaks some of the Aero snap gestures, so we'll capture it to
+        // allow us to receive the mouse button up events later.
+        //
+        // On macOS and X11, capturing the mouse allows us to receive mouse motion outside the
+        // window (button up already worked without capture).
+        if (m_AbsoluteMouseMode && isCaptureActive()) {
+            // NB: Not using SDL_GetGlobalMouseState() because we want our state not the system's
+            Uint32 mouseState = SDL_GetMouseState(nullptr, nullptr);
+            for (Uint32 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; button++) {
+                if (mouseState & SDL_BUTTON(button)) {
+                    SDL_CaptureMouse(SDL_TRUE);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
+{
+    // 外部坐标注入: 点击到达说明输入通道正常, 借此确保注入定时器已启动
+    ensureExtMouseTimer();
+
+    int button;
+
+    if (event->which == SDL_TOUCH_MOUSEID) {
+        // Ignore synthetic mouse events
+        return;
+    }
+    else if (!isCaptureActive()) {
+        if (event->button == SDL_BUTTON_LEFT && event->state == SDL_RELEASED &&
+                isMouseInVideoRegion(event->x, event->y)) {
+            // Capture the mouse again if clicked when unbound.
+            // We start capture on left button released instead of
+            // pressed to avoid sending an errant mouse button released
+            // event to the host when clicking into our window (since
+            // the pressed event was consumed by this code).
+            setCaptureActive(true);
+        }
+        // Not capturing
+        return;
+    }
+    else if (m_AbsoluteMouseMode && !isMouseInVideoRegion(event->x, event->y) && event->state == SDL_PRESSED) {
+        // Ignore button presses outside the video region, but allow button releases
+        return;
+    }
+
+    switch (event->button)
+    {
+        case SDL_BUTTON_LEFT:
+            button = BUTTON_LEFT;
+            break;
+        case SDL_BUTTON_MIDDLE:
+            button = BUTTON_MIDDLE;
+            break;
+        case SDL_BUTTON_RIGHT:
+            button = BUTTON_RIGHT;
+            break;
+        case SDL_BUTTON_X1:
+            button = BUTTON_X1;
+            break;
+        case SDL_BUTTON_X2:
+            button = BUTTON_X2;
+            break;
+        default:
+            SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION,
+                        "Unhandled button event: %d",
+                        event->button);
+            return;
+    }
+
+    if (m_SwapMouseButtons) {
+        if (button == BUTTON_RIGHT)
+            button = BUTTON_LEFT;
+        else if (button == BUTTON_LEFT)
+            button = BUTTON_RIGHT;
+    }
+
+    LiSendMouseButtonEvent(event->state == SDL_PRESSED ?
+                               BUTTON_ACTION_PRESS :
+                               BUTTON_ACTION_RELEASE,
+                           button);
+}
+
+void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
+{
+    if (!isCaptureActive()) {
+        // Not capturing
+        return;
+    }
+    else if (event->which == SDL_TOUCH_MOUSEID) {
+        // Ignore synthetic mouse events
+        return;
+    }
+
+    // Batch all pending mouse motion events to save CPU time
+    Sint32 x = event->x, y = event->y, xrel = event->xrel, yrel = event->yrel;
+    SDL_Event nextEvent;
+    while (SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0) {
+        event = &nextEvent.motion;
+        // Ignore synthetic mouse events
+        if (event->which != SDL_TOUCH_MOUSEID) {
+            x = event->x;
+            y = event->y;
+            xrel += event->xrel;
+            yrel += event->yrel;
+        }
+    }
+
+    // We should not reference the original event anymore
+    event = nullptr;
+
+    if (m_AbsoluteMouseMode) {
+        int windowWidth, windowHeight;
+        SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
+        SDL_Rect src, dst;
+        bool mouseInVideoRegion;
+        src.x = src.y = 0;
+        src.w = m_StreamWidth;
+        src.h = m_StreamHeight;
+        dst.x = dst.y = 0;
+        dst.w = windowWidth;
+        dst.h = windowHeight;
+        // Use the stream and window sizes to determine the video region
+        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+        mouseInVideoRegion = isMouseInVideoRegion(x, y, windowWidth, windowHeight);
+
+        // Clamp motion to the video region
+        x = qMin(qMax(x - dst.x, 0), dst.w);
+        y = qMin(qMax(y - dst.y, 0), dst.h);
+
+        // Send the mouse position update if one of the following is true:
+        // a) it is in the video region now
+        // b) it just left the video region
+        // c) a mouse button is still down from before the cursor left the video region
+        Uint32 buttonState = SDL_GetMouseState(nullptr, nullptr);
+        if (buttonState == 0) {
+            if (m_PendingMouseButtonsAllUpOnVideoRegionLeave) {
+                if (m_NeedsManualCaptureOnLeave) {
+                    // Stop capturing the mouse now
+                    SDL_CaptureMouse(SDL_FALSE);
+                }
+                m_PendingMouseButtonsAllUpOnVideoRegionLeave = false;
+            }
+        }
+
+        if (mouseInVideoRegion || m_MouseWasInVideoRegion || m_PendingMouseButtonsAllUpOnVideoRegionLeave) {
+            LiSendMousePositionEvent((short)x, (short)y, dst.w, dst.h);
+        }
+
+        // Adjust the cursor visibility if applicable
+        if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
+            SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
+            if (!mouseInVideoRegion && buttonState != 0) {
+                m_PendingMouseButtonsAllUpOnVideoRegionLeave = true;
+            }
+        }
+        m_MouseWasInVideoRegion = mouseInVideoRegion;
+    }
+    else {
+        LiSendMouseMoveEvent(xrel, yrel);
+    }
+}
+
+void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
+{
+    if (!isCaptureActive()) {
+        // Not capturing
+        return;
+    }
+    else if (event->which == SDL_TOUCH_MOUSEID) {
+        // Ignore synthetic mouse events
+        return;
+    }
+
+    if (m_AbsoluteMouseMode) {
+        int mouseX, mouseY;
+        SDL_GetMouseState(&mouseX, &mouseY);
+        if (!isMouseInVideoRegion(mouseX, mouseY)) {
+            // Ignore scroll events outside the video region
+            return;
+        }
+    }
+
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+    if (event->preciseY != 0.0f) {
+        if (m_ReverseScrollDirection) {
+            event->preciseY = -event->preciseY;
+        }
+#ifdef Q_OS_DARWIN
+        event->preciseY = SDL_clamp(event->preciseY, -1.0f, 1.0f);
+#endif
+        LiSendHighResScrollEvent((short)(event->preciseY * 120)); // WHEEL_DELTA
+    }
+    if (event->preciseX != 0.0f) {
+        if (m_ReverseScrollDirection) {
+            event->preciseX = -event->preciseX;
+        }
+#ifdef Q_OS_DARWIN
+        event->preciseX = SDL_clamp(event->preciseX, -1.0f, 1.0f);
+#endif
+        LiSendHighResHScrollEvent((short)(event->preciseX * 120)); // WHEEL_DELTA
+    }
+#else
+    if (event->y != 0) {
+        if (m_ReverseScrollDirection) {
+            event->y = -event->y;
+        }
+#ifdef Q_OS_DARWIN
+        event->y = SDL_clamp(event->y, -1, 1);
+#endif
+        LiSendScrollEvent((signed char)event->y);
+    }
+    if (event->x != 0) {
+        if (m_ReverseScrollDirection) {
+            event->x = -event->x;
+        }
+#ifdef Q_OS_DARWIN
+        event->x = SDL_clamp(event->x, -1, 1);
+#endif
+        LiSendHScrollEvent((signed char)event->x);
+    }
+#endif
+}
+
+bool SdlInputHandler::isMouseInVideoRegion(int mouseX, int mouseY, int windowWidth, int windowHeight)
+{
+    SDL_Rect src, dst;
+
+    if (windowWidth < 0 || windowHeight < 0) {
+        SDL_GetWindowSize(m_Window, &windowWidth, &windowHeight);
+    }
+
+    src.x = src.y = 0;
+    src.w = m_StreamWidth;
+    src.h = m_StreamHeight;
+
+    dst.x = dst.y = 0;
+    dst.w = windowWidth;
+    dst.h = windowHeight;
+
+    StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+
+    return (mouseX >= dst.x && mouseX <= dst.x + dst.w) &&
+           (mouseY >= dst.y && mouseY <= dst.y + dst.h);
+}
+
+void SdlInputHandler::updatePointerRegionLock()
+{
+    // Pointer region lock is irrelevant in relative mouse mode
+    if (SDL_GetRelativeMouseMode()) {
+        return;
+    }
+
+    if (!m_PointerRegionLockToggledByUser) {
+        Uint32 fullscreenFlags = SDL_GetWindowFlags(m_Window) & SDL_WINDOW_FULLSCREEN_DESKTOP;
+        m_PointerRegionLockActive = (fullscreenFlags == SDL_WINDOW_FULLSCREEN) ||
+                                    (fullscreenFlags != 0 && SDL_GetNumVideoDisplays() == 1);
+    }
+
+    if (isCaptureActive() && m_PointerRegionLockActive) {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        SDL_Rect src, dst;
+        src.x = src.y = 0;
+        src.w = m_StreamWidth;
+        src.h = m_StreamHeight;
+        dst.x = dst.y = 0;
+        SDL_GetWindowSize(m_Window, &dst.w, &dst.h);
+        StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
+        SDL_SetWindowMouseRect(m_Window, &dst);
+#elif SDL_VERSION_ATLEAST(2, 0, 15)
+        SDL_SetWindowMouseGrab(m_Window, SDL_TRUE);
+#else
+        SDL_SetWindowGrab(m_Window, SDL_TRUE);
+#endif
+    }
+    else {
+#if SDL_VERSION_ATLEAST(2, 0, 18)
+        SDL_SetWindowMouseRect(m_Window, nullptr);
+#elif SDL_VERSION_ATLEAST(2, 0, 15)
+        SDL_SetWindowMouseGrab(m_Window, SDL_FALSE);
+#else
+        SDL_SetWindowGrab(m_Window, SDL_FALSE);
+#endif
+    }
+}
