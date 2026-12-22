@@ -1,25 +1,32 @@
 #include "input.h"
 
 // ============================================================================
-// 外部绝对坐标注入 (大漠/DM 后台脚本支持)
+// 外部绝对坐标注入 - UDP 事件驱动版 (高频模拟真人操作, 20ms 级)
 // ----------------------------------------------------------------------------
-// 原理: 新增一个 SDL 定时器, 周期性读取坐标文件, 直接调用 LiSendMousePositionEvent
-//       发送 MOUSE_MOVE_ABS 包。此路径绕过 SDL 的 raw input / WM_MOUSEMOVE,
-//       因此大漠的 MoveTo 无需真实移动本地光标即可驱动远端光标。
+// 原理: 脚本每次 MoveTo 直接发一个 UDP 包到 127.0.0.1:47999,
+//       补丁的接收线程收到后立即调用 LiSendMousePositionEvent 发包。
+//       无轮询、无采样延迟、无丢点, 20ms 甚至 5ms 间隔都能精确还原。
 //
-// 只改本文件: 定时器在 handleMouseButtonEvent() 中首次点击时启动
-//             (用户场景"点击正常", 故一定会被触发)。
+// 双通道设计:
+//   - UDP 通道 (主): 事件驱动, 精确, 用于高频移动
+//   - 文件通道 (备): 保留原 moonlight_pos.txt 轮询, 兼容旧脚本 / 手动测试
 //
-// 坐标文件:  默认 "moonlight_pos.txt" (进程工作目录, 便携版即 Moonlight.exe 同目录)
-//            可用环境变量 MOONLIGHT_POS_FILE 指定完整路径。
-// 文件格式:  单行 "x,y" 或 "x,y,w,h"
-//            x,y 为 stream 坐标系像素 (本例 0..1280, 0..960)
-//            w,h 为参考尺寸, 默认 1280,960 (须与串流分辨率一致)
-// 适用模式:  相对鼠标模式 (默认/游戏模式)。绝对模式下原生光标位置会持续发包,
-//            与本注入冲突, 无需使用本方案。
+// UDP 协议: 纯文本单行 "x,y" 或 "x,y,w,h", 与文件通道格式相同
+//   x,y 为 stream 坐标 (本例 0..1280, 0..960)
+//   w,h 为参考尺寸, 默认 1280,960
+// 端口: 默认 47999 (避开 Sunshine 的 47989/47990), 可用环境变量 MOONLIGHT_UDP_PORT 改, 支持多开
+// 通道: 可选环境变量 MOONLIGHT_UDP_CHANNEL, 设置后只接受包内携带的相同通道名, 防止多开串台
+// 适用模式: 相对鼠标模式 (不要加 --absolute-mouse)
 // ============================================================================
 #include <stdio.h>
+#include <string.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#pragma comment(lib, "ws2_32.lib")
+#endif
 
+// ---------- 文件通道 (兼容保留) ----------
 static SDL_TimerID g_ExtMouseTimer = 0;
 static int g_ExtLastX = -1;
 static int g_ExtLastY = -1;
@@ -34,14 +41,22 @@ static const char* extMousePosFilePath()
     return "moonlight_pos.txt";
 }
 
+// 统一发包入口: 两通道共用, 含边界钳制
+static void extSendPosition(int x, int y, int w, int h)
+{
+    if (w <= 0) w = 1280;
+    if (h <= 0) h = 960;
+    if (x > w) x = w;
+    if (y > h) y = h;
+    LiSendMousePositionEvent((short)x, (short)y, (short)w, (short)h);
+}
+
 static Uint32 SDLCALL extMouseTimerCallback(Uint32 interval, void* param)
 {
     (void)param;
-
     const char* path = extMousePosFilePath();
     FILE* fp = fopen(path, "r");
     if (fp == nullptr) {
-        // 连续约 10 秒读不到文件则自动停止, 避免空转; 下次点击会重新启动
         if (++g_ExtIdleTicks > 600) {
             SDL_RemoveTimer(g_ExtMouseTimer);
             g_ExtMouseTimer = 0;
@@ -50,36 +65,129 @@ static Uint32 SDLCALL extMouseTimerCallback(Uint32 interval, void* param)
         }
         return interval;
     }
-
     g_ExtIdleTicks = 0;
-
     char line[128] = {0};
     if (fgets(line, sizeof(line), fp) != nullptr) {
         fclose(fp);
-
         int x = -1, y = -1, w = 1280, h = 960;
         if (sscanf(line, "%d,%d,%d,%d", &x, &y, &w, &h) >= 2 &&
             x >= 0 && y >= 0 && w > 0 && h > 0) {
-            if (x > w) x = w;
-            if (y > h) y = h;
-
             if (x != g_ExtLastX || y != g_ExtLastY) {
                 g_ExtLastX = x;
                 g_ExtLastY = y;
-                LiSendMousePositionEvent((short)x, (short)y, (short)w, (short)h);
+                extSendPosition(x, y, w, h);
+            }
+        }
+    } else {
+        fclose(fp);
+    }
+    return interval;
+}
+
+// ---------- UDP 通道 (主, 事件驱动) ----------
+// 端口可由环境变量配置, 多开时每个 Moonlight 实例给一个独立端口
+static int extUdpPort()
+{
+    const char* s = SDL_getenv("MOONLIGHT_UDP_PORT");
+    if (s != nullptr && s[0] != '\0') {
+        int p = SDL_atoi(s);
+        if (p > 0 && p <= 65535) return p;
+    }
+    return 47999;
+}
+
+// 通道名: 设置后只接受 UDP 包里第三个字段(名字)匹配的包, 防串台
+static const char* extUdpChannel()
+{
+    const char* s = SDL_getenv("MOONLIGHT_UDP_CHANNEL");
+    return (s != nullptr && s[0] != '\0') ? s : nullptr;
+}
+
+#ifdef _WIN32
+static SOCKET g_ExtUdpSock = INVALID_SOCKET;
+static SDL_Thread* g_ExtUdpThread = nullptr;
+static volatile bool g_ExtUdpRun = false;
+
+static int SDLCALL extUdpReceiveThread(void* param)
+{
+    (void)param;
+    char buf[128];
+    // 100ms 接收超时, 便于退出线程时检查 g_ExtUdpRun
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 100000;
+    setsockopt(g_ExtUdpSock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof(tv));
+
+    const char* myChannel = extUdpChannel();
+    while (g_ExtUdpRun) {
+        int n = recvfrom(g_ExtUdpSock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
+        if (n > 0) {
+            buf[n] = '\0';
+            // 可选通道名: 用 ':' 分隔
+            //   x,y           x,y,w,h           (不带通道, 兼容旧脚本)
+            //   x,y:C1        x,y,w,h:C1        (带通道名 C1)
+            char packetChannel[64] = {0};
+            char* colon = strchr(buf, ':');
+            if (colon != nullptr) {
+                *colon = '\0';
+                strncpy(packetChannel, colon + 1, sizeof(packetChannel) - 1);
+            }
+            // 本实例若设了 MOONLIGHT_UDP_CHANNEL, 只接受通道名匹配的包, 防多开串台
+            if (myChannel != nullptr && strcmp(packetChannel, myChannel) != 0) {
+                continue;
+            }
+            int x = -1, y = -1, w = 1280, h = 960;
+            if (sscanf(buf, "%d,%d,%d,%d", &x, &y, &w, &h) >= 2 &&
+                x >= 0 && y >= 0 && w > 0 && h > 0) {
+                extSendPosition(x, y, w, h);
             }
         }
     }
-    else {
-        fclose(fp);
+    return 0;
+}
+
+static void ensureExtUdpReceiver()
+{
+    if (g_ExtUdpSock != INVALID_SOCKET) return;
+
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+
+    g_ExtUdpSock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_ExtUdpSock == INVALID_SOCKET) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "External mouse UDP socket failed");
+        return;
     }
 
-    return interval;
+    int port = extUdpPort();
+    SOCKADDR_IN addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // 只监听本机
+    addr.sin_port = htons((u_short)port);
+    if (bind(g_ExtUdpSock, (SOCKADDR*)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION, "External mouse UDP bind failed on port %d (already in use by another instance?)", port);
+        closesocket(g_ExtUdpSock);
+        g_ExtUdpSock = INVALID_SOCKET;
+        return;
+    }
+
+    g_ExtUdpRun = true;
+    g_ExtUdpThread = SDL_CreateThread(extUdpReceiveThread, "ExtMouseUdp", nullptr);
+    const char* channel = extUdpChannel();
+    SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "External mouse UDP receiver started on 127.0.0.1:%d channel=%s",
+                port, channel != nullptr ? channel : "(any)");
 }
+#endif
 
 static void ensureExtMouseTimer()
 {
     if (g_ExtMouseTimer == 0) {
+#ifdef _WIN32
+        // 优先启动 UDP 事件驱动通道
+        ensureExtUdpReceiver();
+#endif
+        // 文件通道保留作为回退 / 兼容旧脚本
         g_ExtMouseTimer = SDL_AddTimer(16, extMouseTimerCallback, nullptr);
         g_ExtLastX = -1;
         g_ExtLastY = -1;
@@ -98,14 +206,7 @@ static void ensureExtMouseTimer()
 void SdlInputHandler::notifyMouseLeave()
 {
     if (m_NeedsManualCaptureOnLeave) {
-        // SDL on Windows doesn't send the mouse button up until the mouse re-enters the window
-        // after leaving it. This breaks some of the Aero snap gestures, so we'll capture it to
-        // allow us to receive the mouse button up events later.
-        //
-        // On macOS and X11, capturing the mouse allows us to receive mouse motion outside the
-        // window (button up already worked without capture).
         if (m_AbsoluteMouseMode && isCaptureActive()) {
-            // NB: Not using SDL_GetGlobalMouseState() because we want our state not the system's
             Uint32 mouseState = SDL_GetMouseState(nullptr, nullptr);
             for (Uint32 button = SDL_BUTTON_LEFT; button <= SDL_BUTTON_X2; button++) {
                 if (mouseState & SDL_BUTTON(button)) {
@@ -119,30 +220,21 @@ void SdlInputHandler::notifyMouseLeave()
 
 void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 {
-    // 外部坐标注入: 点击到达说明输入通道正常, 借此确保注入定时器已启动
     ensureExtMouseTimer();
 
     int button;
 
     if (event->which == SDL_TOUCH_MOUSEID) {
-        // Ignore synthetic mouse events
         return;
     }
     else if (!isCaptureActive()) {
         if (event->button == SDL_BUTTON_LEFT && event->state == SDL_RELEASED &&
                 isMouseInVideoRegion(event->x, event->y)) {
-            // Capture the mouse again if clicked when unbound.
-            // We start capture on left button released instead of
-            // pressed to avoid sending an errant mouse button released
-            // event to the host when clicking into our window (since
-            // the pressed event was consumed by this code).
             setCaptureActive(true);
         }
-        // Not capturing
         return;
     }
     else if (m_AbsoluteMouseMode && !isMouseInVideoRegion(event->x, event->y) && event->state == SDL_PRESSED) {
-        // Ignore button presses outside the video region, but allow button releases
         return;
     }
 
@@ -186,20 +278,16 @@ void SdlInputHandler::handleMouseButtonEvent(SDL_MouseButtonEvent* event)
 void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 {
     if (!isCaptureActive()) {
-        // Not capturing
         return;
     }
     else if (event->which == SDL_TOUCH_MOUSEID) {
-        // Ignore synthetic mouse events
         return;
     }
 
-    // Batch all pending mouse motion events to save CPU time
     Sint32 x = event->x, y = event->y, xrel = event->xrel, yrel = event->yrel;
     SDL_Event nextEvent;
     while (SDL_PeepEvents(&nextEvent, 1, SDL_GETEVENT, SDL_MOUSEMOTION, SDL_MOUSEMOTION) > 0) {
         event = &nextEvent.motion;
-        // Ignore synthetic mouse events
         if (event->which != SDL_TOUCH_MOUSEID) {
             x = event->x;
             y = event->y;
@@ -208,7 +296,6 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
         }
     }
 
-    // We should not reference the original event anymore
     event = nullptr;
 
     if (m_AbsoluteMouseMode) {
@@ -222,23 +309,16 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
         dst.x = dst.y = 0;
         dst.w = windowWidth;
         dst.h = windowHeight;
-        // Use the stream and window sizes to determine the video region
         StreamUtils::scaleSourceToDestinationSurface(&src, &dst);
         mouseInVideoRegion = isMouseInVideoRegion(x, y, windowWidth, windowHeight);
 
-        // Clamp motion to the video region
         x = qMin(qMax(x - dst.x, 0), dst.w);
         y = qMin(qMax(y - dst.y, 0), dst.h);
 
-        // Send the mouse position update if one of the following is true:
-        // a) it is in the video region now
-        // b) it just left the video region
-        // c) a mouse button is still down from before the cursor left the video region
         Uint32 buttonState = SDL_GetMouseState(nullptr, nullptr);
         if (buttonState == 0) {
             if (m_PendingMouseButtonsAllUpOnVideoRegionLeave) {
                 if (m_NeedsManualCaptureOnLeave) {
-                    // Stop capturing the mouse now
                     SDL_CaptureMouse(SDL_FALSE);
                 }
                 m_PendingMouseButtonsAllUpOnVideoRegionLeave = false;
@@ -249,7 +329,6 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
             LiSendMousePositionEvent((short)x, (short)y, dst.w, dst.h);
         }
 
-        // Adjust the cursor visibility if applicable
         if (mouseInVideoRegion ^ m_MouseWasInVideoRegion) {
             SDL_ShowCursor((mouseInVideoRegion && m_MouseCursorCapturedVisibilityState == SDL_DISABLE) ? SDL_DISABLE : SDL_ENABLE);
             if (!mouseInVideoRegion && buttonState != 0) {
@@ -266,11 +345,9 @@ void SdlInputHandler::handleMouseMotionEvent(SDL_MouseMotionEvent* event)
 void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
 {
     if (!isCaptureActive()) {
-        // Not capturing
         return;
     }
     else if (event->which == SDL_TOUCH_MOUSEID) {
-        // Ignore synthetic mouse events
         return;
     }
 
@@ -278,7 +355,6 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
         int mouseX, mouseY;
         SDL_GetMouseState(&mouseX, &mouseY);
         if (!isMouseInVideoRegion(mouseX, mouseY)) {
-            // Ignore scroll events outside the video region
             return;
         }
     }
@@ -291,7 +367,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
 #ifdef Q_OS_DARWIN
         event->preciseY = SDL_clamp(event->preciseY, -1.0f, 1.0f);
 #endif
-        LiSendHighResScrollEvent((short)(event->preciseY * 120)); // WHEEL_DELTA
+        LiSendHighResScrollEvent((short)(event->preciseY * 120));
     }
     if (event->preciseX != 0.0f) {
         if (m_ReverseScrollDirection) {
@@ -300,7 +376,7 @@ void SdlInputHandler::handleMouseWheelEvent(SDL_MouseWheelEvent* event)
 #ifdef Q_OS_DARWIN
         event->preciseX = SDL_clamp(event->preciseX, -1.0f, 1.0f);
 #endif
-        LiSendHighResHScrollEvent((short)(event->preciseX * 120)); // WHEEL_DELTA
+        LiSendHighResHScrollEvent((short)(event->preciseX * 120));
     }
 #else
     if (event->y != 0) {
@@ -348,7 +424,6 @@ bool SdlInputHandler::isMouseInVideoRegion(int mouseX, int mouseY, int windowWid
 
 void SdlInputHandler::updatePointerRegionLock()
 {
-    // Pointer region lock is irrelevant in relative mouse mode
     if (SDL_GetRelativeMouseMode()) {
         return;
     }
