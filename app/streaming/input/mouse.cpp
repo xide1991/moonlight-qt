@@ -16,6 +16,8 @@
 //   w,h 为参考尺寸, 默认 1280,960
 // 端口: 默认 47999 (避开 Sunshine 的 47989/47990), 可用环境变量 MOONLIGHT_UDP_PORT 改, 支持多开
 // 通道: 可选环境变量 MOONLIGHT_UDP_CHANNEL, 设置后只接受包内携带的相同通道名, 防止多开串台
+// 启动: 进程启动时即开启 UDP 接收线程, 不依赖窗口内首次鼠标点击
+//       (修复: 关闭串流窗口后重新打开, 若未点击窗口内部, 坐标包被静默丢弃)
 // 适用模式: 相对鼠标模式 (不要加 --absolute-mouse)
 // ============================================================================
 #include <stdio.h>
@@ -195,6 +197,32 @@ static void ensureExtMouseTimer()
         SDL_LogInfo(SDL_LOG_CATEGORY_APPLICATION, "External mouse injection timer started");
     }
 }
+
+#ifdef _WIN32
+// 进程启动后延迟开启 UDP 接收线程, 不依赖 handleMouseButtonEvent() 的首次点击。
+// 修复"第一次打开窗口坐标生效, 关闭重开后坐标无效": 重开后若未点击窗口内部,
+// 旧版不会创建接收线程, 发到 127.0.0.1:<port> 的坐标包被系统静默丢弃。
+// 延迟 300ms 是等 SDL/日志系统初始化完成, 便于在 Moonlight-*.log 中看到启动记录。
+// LiSendMousePositionEvent() 在输入流未初始化时直接返回 -2, 提前监听无副作用。
+static Uint32 SDLCALL extMouseDeferredStart(Uint32 interval, void* param)
+{
+    (void)interval;
+    (void)param;
+    ensureExtMouseTimer();
+    return 0; // 一次性定时器, 执行后自动移除
+}
+
+namespace {
+struct ExtMouseAutoStart {
+    ExtMouseAutoStart() {
+        if (SDL_AddTimer(300, extMouseDeferredStart, nullptr) == 0) {
+            ensureExtMouseTimer(); // 定时器子系统未就绪时的兜底
+        }
+    }
+};
+static ExtMouseAutoStart g_ExtMouseAutoStart;
+}
+#endif
 // ============================================================================
 // 外部绝对坐标注入 - END
 // ============================================================================
