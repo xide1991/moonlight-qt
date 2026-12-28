@@ -16,6 +16,8 @@
 //   BTN:<btn>:<1|0>:CH               鼠标按键 (1左 2中 3右 4X1 5X2; 1按下 0松开)
 //   KEY:<vk>:<1|0>[:<mods>]:CH       键盘 (Win32 VK; 1按下 0松开; mods 位掩码, 0x10=扩展键)
 //   WHL:<clicks>:CH                  滚轮 (clicks = delta/120, 有符号)
+//   REL:<dx>,<dy>:CH                 相对位移 (键鼠同步游戏模式; 走 LiSendMouseMoveEvent,
+//                                    避免游戏用 Raw Input 读鼠标时每 20ms 的绝对跳变变成漂移)
 //   注: 事件包必须带通道名; 集中转发器会把 :IP 自动改写为 :通道名 再投递
 // 端口: 默认 47999 (避开 Sunshine 的 47989/47990), 可用环境变量 MOONLIGHT_UDP_PORT 改, 支持多开
 // 通道: 可选环境变量 MOONLIGHT_UDP_CHANNEL, 设置后只接受包内携带的相同通道名, 防止多开串台
@@ -158,6 +160,18 @@ static void extHandleUdpPacket(const char* buf, const char* myChannel)
         if (sscanf(body + 4, "%d", &clicks) == 1 &&
             clicks >= -127 && clicks <= 127 && clicks != 0) {
             LiSendScrollEvent((signed char)clicks);
+        }
+        return;
+    }
+    // 相对位移: REL:<dx>,<dy>[:CH] (键鼠同步游戏模式)
+    // 与源端物理鼠标的相对输入语义一致; 绝对坐标包在游戏内会被当作
+    // 额外的相对量并持续漂移, 故目标端移动改走这一路。
+    if (strncmp(body, "REL:", 4) == 0) {
+        int dx = 0, dy = 0;
+        if (sscanf(body + 4, "%d,%d", &dx, &dy) == 2 &&
+            dx >= -32768 && dx <= 32767 && dy >= -32768 && dy <= 32767 &&
+            (dx != 0 || dy != 0)) {
+            LiSendMouseMoveEvent((short)dx, (short)dy);
         }
         return;
     }
