@@ -11,9 +11,12 @@
 //   - UDP 通道 (主): 事件驱动, 精确, 用于高频移动
 //   - 文件通道 (备): 保留原 moonlight_pos.txt 轮询, 兼容旧脚本 / 手动测试
 //
-// UDP 协议: 纯文本单行 "x,y" 或 "x,y,w,h", 与文件通道格式相同
-//   x,y 为 stream 坐标 (本例 0..1280, 0..960)
-//   w,h 为参考尺寸, 默认 1280,960
+// UDP 协议: 纯 ASCII 文本单行, 最后一个 ':' 之后为通道名
+//   x,y[:CH] / x,y,w,h[:CH]          绝对坐标 (x,y 为 stream 坐标, 默认参考尺寸 1280x960)
+//   BTN:<btn>:<1|0>:CH               鼠标按键 (1左 2中 3右 4X1 5X2; 1按下 0松开)
+//   KEY:<vk>:<1|0>[:<mods>]:CH       键盘 (Win32 VK; 1按下 0松开; mods 位掩码, 0x10=扩展键)
+//   WHL:<clicks>:CH                  滚轮 (clicks = delta/120, 有符号)
+//   注: 事件包必须带通道名; 集中转发器会把 :IP 自动改写为 :通道名 再投递
 // 端口: 默认 47999 (避开 Sunshine 的 47989/47990), 可用环境变量 MOONLIGHT_UDP_PORT 改, 支持多开
 // 通道: 可选环境变量 MOONLIGHT_UDP_CHANNEL, 设置后只接受包内携带的相同通道名, 防止多开串台
 // 启动: 进程启动时即开启 UDP 接收线程, 不依赖窗口内首次鼠标点击
@@ -110,6 +113,62 @@ static SOCKET g_ExtUdpSock = INVALID_SOCKET;
 static SDL_Thread* g_ExtUdpThread = nullptr;
 static volatile bool g_ExtUdpRun = false;
 
+// 统一解析 UDP 文本包: 最后一个 ':' 之后为通道名, 之前为载荷
+static void extHandleUdpPacket(const char* buf, const char* myChannel)
+{
+    char body[128] = {0};
+    char packetChannel[64] = {0};
+    const char* colon = strrchr(buf, ':');
+    if (colon != nullptr) {
+        strncpy(packetChannel, colon + 1, sizeof(packetChannel) - 1);
+        size_t len = (size_t)(colon - buf);
+        if (len >= sizeof(body)) len = sizeof(body) - 1;
+        memcpy(body, buf, len);
+        body[len] = '\0';
+    } else {
+        strncpy(body, buf, sizeof(body) - 1);
+    }
+    // 本实例若设了 MOONLIGHT_UDP_CHANNEL, 只接受通道名匹配的包, 防多开串台
+    if (myChannel != nullptr && strcmp(packetChannel, myChannel) != 0) {
+        return;
+    }
+
+    // 鼠标按键: BTN:<btn>:<1|0>[:CH]
+    if (strncmp(body, "BTN:", 4) == 0) {
+        int btn = 0, act = 0;
+        if (sscanf(body + 4, "%d:%d", &btn, &act) == 2 &&
+            btn >= BUTTON_LEFT && btn <= BUTTON_X2) {
+            LiSendMouseButtonEvent(act ? BUTTON_ACTION_PRESS : BUTTON_ACTION_RELEASE, btn);
+        }
+        return;
+    }
+    // 键盘: KEY:<vk>:<1|0>[:<mods>][:CH]
+    if (strncmp(body, "KEY:", 4) == 0) {
+        int vk = 0, act = 0, mods = 0;
+        int n = sscanf(body + 4, "%d:%d:%d", &vk, &act, &mods);
+        if (n >= 2 && vk >= 0 && vk <= 255) {
+            LiSendKeyboardEvent((short)vk, act ? KEY_ACTION_DOWN : KEY_ACTION_UP,
+                                (char)(mods & 0x1F));
+        }
+        return;
+    }
+    // 滚轮: WHL:<clicks>[:CH]
+    if (strncmp(body, "WHL:", 4) == 0) {
+        int clicks = 0;
+        if (sscanf(body + 4, "%d", &clicks) == 1 &&
+            clicks >= -127 && clicks <= 127 && clicks != 0) {
+            LiSendScrollEvent((signed char)clicks);
+        }
+        return;
+    }
+    // 绝对坐标: x,y[:CH] / x,y,w,h[:CH] (兼容旧脚本)
+    int x = -1, y = -1, w = 1280, h = 960;
+    if (sscanf(body, "%d,%d,%d,%d", &x, &y, &w, &h) >= 2 &&
+        x >= 0 && y >= 0 && w > 0 && h > 0) {
+        extSendPosition(x, y, w, h);
+    }
+}
+
 static int SDLCALL extUdpReceiveThread(void* param)
 {
     (void)param;
@@ -125,24 +184,7 @@ static int SDLCALL extUdpReceiveThread(void* param)
         int n = recvfrom(g_ExtUdpSock, buf, sizeof(buf) - 1, 0, nullptr, nullptr);
         if (n > 0) {
             buf[n] = '\0';
-            // 可选通道名: 用 ':' 分隔
-            //   x,y           x,y,w,h           (不带通道, 兼容旧脚本)
-            //   x,y:C1        x,y,w,h:C1        (带通道名 C1)
-            char packetChannel[64] = {0};
-            char* colon = strchr(buf, ':');
-            if (colon != nullptr) {
-                *colon = '\0';
-                strncpy(packetChannel, colon + 1, sizeof(packetChannel) - 1);
-            }
-            // 本实例若设了 MOONLIGHT_UDP_CHANNEL, 只接受通道名匹配的包, 防多开串台
-            if (myChannel != nullptr && strcmp(packetChannel, myChannel) != 0) {
-                continue;
-            }
-            int x = -1, y = -1, w = 1280, h = 960;
-            if (sscanf(buf, "%d,%d,%d,%d", &x, &y, &w, &h) >= 2 &&
-                x >= 0 && y >= 0 && w > 0 && h > 0) {
-                extSendPosition(x, y, w, h);
-            }
+            extHandleUdpPacket(buf, myChannel);
         }
     }
     return 0;
